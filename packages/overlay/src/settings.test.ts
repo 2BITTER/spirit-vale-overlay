@@ -239,6 +239,228 @@ describe("overlay settings", () => {
     expect(normalizeOverlaySettings({ schemaVersion: 4, meterStatType: "tanked" }, bounds).meterStatType).toBe("tanked");
     expect(normalizeOverlaySettings({ schemaVersion: 4, meterStatType: "not-a-real-type" }, bounds).meterStatType).toBe("damage");
   });
+
+  describe("multi-monitor migration (schema 4 -> 5)", () => {
+    // A second display sitting left of primary pushes the union's origin negative; primaryOffset
+    // is how far the primary display's own origin sits from that union origin.
+    const wideBounds = { x: -1920, y: 0, width: 5120, height: 1440 };
+    const primaryOffset = { x: 1920, y: 0 };
+
+    test("shifts legacy (schema 4) element positions by the primary-display offset", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: { health: { x: 1040, y: 910, width: 380, height: 50 } },
+      }, wideBounds, primaryOffset);
+
+      // 1040 was relative to the primary display's own left edge; re-expressed against the union
+      // origin (which is now 1920px further left) it becomes 1040 + 1920.
+      expect(settings.elements.health).toMatchObject({ x: 2960, y: 910 });
+      expect(settings.schemaVersion).toBe(5);
+    });
+
+    test("does not double-shift settings already on schema 5", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { health: { x: 2960, y: 910, width: 380, height: 50 } },
+      }, wideBounds, primaryOffset);
+
+      expect(settings.elements.health).toMatchObject({ x: 2960, y: 910 });
+    });
+
+    test("is a no-op when the primary display is already the union's top-left-most display", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: { health: { x: 1040, y: 910, width: 380, height: 50 } },
+      }, { x: 0, y: 0, width: 2560, height: 1440 });
+
+      expect(settings.elements.health).toMatchObject({ x: 1040, y: 910 });
+    });
+
+    test("shifts fresh defaults onto the primary display, not the union origin", () => {
+      const settings = defaultOverlaySettings(wideBounds, primaryOffset);
+      expect(settings.elements.health.x).toBe(1040 + 1920);
+    });
+  });
+
+  describe("anchors", () => {
+    test("keeps a well-formed anchor and cascades the child's position from the parent", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: {
+          health: { x: 100, y: 100, width: 300, height: 50 },
+          mana: {
+            x: 999, y: 999, width: 300, height: 50,
+            anchor: { parentId: "health", offsetX: 0, offsetY: 60, matchWidth: false, matchHeight: false },
+          },
+        },
+      }, bounds);
+
+      expect(settings.elements.mana.anchor).toMatchObject({ parentId: "health", offsetX: 0, offsetY: 60 });
+      // x/y come from the parent + offset, not the stale stored value.
+      expect(settings.elements.mana).toMatchObject({ x: 100, y: 160 });
+    });
+
+    test("drops a self-referencing anchor", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: { health: { anchor: { parentId: "health", offsetX: 0, offsetY: 0, matchWidth: false, matchHeight: false } } },
+      }, bounds);
+
+      expect(settings.elements.health.anchor).toBeUndefined();
+    });
+
+    test("breaks a two-element cycle by dropping one side, leaving the other validly anchored", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: {
+          health: { anchor: { parentId: "mana", offsetX: 0, offsetY: 0, matchWidth: false, matchHeight: false } },
+          mana: { anchor: { parentId: "health", offsetX: 0, offsetY: 0, matchWidth: false, matchHeight: false } },
+        },
+      }, bounds);
+
+      // Neither element anchors to something that's itself in a cycle: whichever gets cleared
+      // first (by OVERLAY_ELEMENT_IDS order) becomes a root, and the other's anchor to it is then
+      // perfectly valid — dropping only one side is enough to restore a valid forest.
+      const anchored = [settings.elements.health.anchor, settings.elements.mana.anchor].filter(Boolean);
+      expect(anchored.length).toBe(1);
+    });
+
+    test("drops an anchor pointing at a nonexistent parent id", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 4,
+        elements: { health: { anchor: { parentId: "not-a-real-element", offsetX: 0, offsetY: 0 } } },
+      }, bounds);
+
+      expect(settings.elements.health.anchor).toBeUndefined();
+    });
+
+    test("round-trips an anchor through save and load", async () => {
+      const settingsPath = await createSettingsPath();
+      const settings = defaultOverlaySettings(bounds);
+      settings.elements.mana.anchor = { parentId: "health", offsetX: 0, offsetY: 60, matchWidth: true, matchHeight: false };
+      await saveOverlaySettings(settings, settingsPath);
+
+      const reloaded = await loadOverlaySettings(settingsPath, bounds);
+      expect(reloaded.elements.mana.anchor).toEqual({ parentId: "health", offsetX: 0, offsetY: 60, matchWidth: true, matchHeight: false });
+    });
+  });
+
+  describe("lock to screen", () => {
+    // A secondary display to the right of primary, matching the wideBounds/primaryOffset pair
+    // used in the multi-monitor migration tests above.
+    const wideBounds = { x: -1920, y: 0, width: 5120, height: 1440 };
+    const secondaryDisplay = { id: 2, x: 1920, y: 0, width: 1920, height: 1080 };
+    const displays = [{ id: 1, x: 0, y: 0, width: 1920, height: 1080 }, secondaryDisplay];
+
+    test("clamps a locked element to its display's rect, not the whole (union) window", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: {
+          // Way outside secondaryDisplay's [1920, 3840) x-range, but well inside the 5120-wide union
+          // — this is exactly the bug an earlier version of this clamp had: using the union's
+          // absolute screen origin as if it were a window-local coordinate.
+          health: { x: 5000, y: 900, width: 380, height: 50, lockedDisplayId: 2 },
+        },
+      }, wideBounds, undefined, displays);
+
+      expect(settings.elements.health.x).toBe(secondaryDisplay.x + secondaryDisplay.width - 380);
+      expect(settings.elements.health.lockedDisplayId).toBe(2);
+    });
+
+    test("an unlocked element on the same wide layout still clamps to the whole union", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { health: { x: 5000, y: 900, width: 380, height: 50 } },
+      }, wideBounds, undefined, displays);
+
+      expect(settings.elements.health.x).toBe(wideBounds.width - 380);
+      expect(settings.elements.health.lockedDisplayId).toBeUndefined();
+    });
+
+    test("drops the lock if that display is no longer connected", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { health: { x: 100, y: 100, width: 380, height: 50, lockedDisplayId: 999 } },
+      }, wideBounds, undefined, displays);
+
+      expect(settings.elements.health.lockedDisplayId).toBeUndefined();
+    });
+
+    test("round-trips a display lock through save and load", async () => {
+      const settingsPath = await createSettingsPath();
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { health: { x: 2000, y: 100, width: 380, height: 50, lockedDisplayId: 2 } },
+      }, wideBounds, undefined, displays);
+      await saveOverlaySettings(settings, settingsPath);
+
+      const reloaded = await loadOverlaySettings(settingsPath, wideBounds, undefined, displays);
+      expect(reloaded.elements.health.lockedDisplayId).toBe(2);
+    });
+  });
+
+  describe("status grid growth direction", () => {
+    test("keeps a valid direction", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { buffs: { growthDirection: "up" } },
+      }, bounds);
+
+      expect(settings.elements.buffs.growthDirection).toBe("up");
+    });
+
+    test("drops an invalid direction, leaving it undefined (defaults to right)", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { buffs: { growthDirection: "sideways" } },
+      }, bounds);
+
+      expect(settings.elements.buffs.growthDirection).toBeUndefined();
+    });
+
+    test("round-trips a growth direction through save and load", async () => {
+      const settingsPath = await createSettingsPath();
+      const settings = defaultOverlaySettings(bounds);
+      settings.elements.toggles.growthDirection = "left";
+      await saveOverlaySettings(settings, settingsPath);
+
+      const reloaded = await loadOverlaySettings(settingsPath, bounds);
+      expect(reloaded.elements.toggles.growthDirection).toBe("left");
+    });
+  });
+
+  describe("resource bar fill color", () => {
+    test("keeps a valid 6-digit hex color, lowercased", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        elements: { health: { fillColor: "#C2333D" } },
+      }, bounds);
+
+      expect(settings.elements.health.fillColor).toBe("#c2333d");
+    });
+
+    test.each(["red", "#fff", "#gggggg", "#12345", "rgb(1,2,3)"])(
+      "drops an invalid color %p, leaving it undefined",
+      (value) => {
+        const settings = normalizeOverlaySettings({
+          schemaVersion: 5,
+          elements: { health: { fillColor: value } },
+        }, bounds);
+
+        expect(settings.elements.health.fillColor).toBeUndefined();
+      },
+    );
+
+    test("round-trips a fill color through save and load", async () => {
+      const settingsPath = await createSettingsPath();
+      const settings = defaultOverlaySettings(bounds);
+      settings.elements.mana.fillColor = "#2d69cd";
+      await saveOverlaySettings(settings, settingsPath);
+
+      const reloaded = await loadOverlaySettings(settingsPath, bounds);
+      expect(reloaded.elements.mana.fillColor).toBe("#2d69cd");
+    });
+  });
 });
 
 async function createSettingsPath(): Promise<string> {

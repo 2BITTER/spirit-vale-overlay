@@ -6,11 +6,15 @@ import { loadJsonSettings } from "@spiritvale/ui-core/json-settings";
 import {
   KEYBIND_ACTIONS,
   OVERLAY_ELEMENT_IDS,
+  STATUS_GROWTH_DIRECTIONS,
   type KeybindAction,
+  type OverlayElementAnchor,
   type OverlayElementId,
   type OverlayElementSettings,
   type StatType,
+  type StatusGrowthDirection,
 } from "./app-types.ts";
+import { hasAnchorCycle, settleAnchors, type ElementsById } from "./anchors.ts";
 import {
   REQUIRED_STATUS_CATEGORIES,
   normalizeRequiredStatusIds,
@@ -20,8 +24,12 @@ import {
 export { KEYBIND_ACTIONS, OVERLAY_ELEMENT_IDS };
 export type { KeybindAction, OverlayElementId, OverlayElementSettings };
 
+/** The last schema version whose element x/y were relative to the primary display only. */
+const LEGACY_SINGLE_DISPLAY_SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
+
 export interface OverlaySettings {
-  schemaVersion: 4;
+  schemaVersion: typeof SCHEMA_VERSION;
   locked: boolean;
   shortcuts: Record<KeybindAction, string>;
   elements: Record<OverlayElementId, OverlayElementSettings>;
@@ -45,6 +53,37 @@ export interface DisplayBounds {
   height: number;
 }
 
+/**
+ * Where the primary display's top-left corner sits within the overlay window's own coordinate
+ * space (the union of all displays). Zero when the primary display is the union's top-left-most
+ * display, which is the common case and was implicitly assumed by every pre-v5 saved layout.
+ * Used to keep default/legacy element positions landing on the primary display rather than at the
+ * union's origin, which may be a different, unrelated monitor.
+ */
+export interface PrimaryDisplayOffset {
+  x: number;
+  y: number;
+}
+
+const ZERO_OFFSET: PrimaryDisplayOffset = { x: 0, y: 0 };
+
+/** A connected display's rect, in the overlay window's own coordinate space, plus its stable OS id. */
+export interface DisplayInfo extends DisplayBounds {
+  id: number;
+}
+
+const NO_DISPLAYS: readonly DisplayInfo[] = [];
+
+/** The overlay window spans every display, not just the primary one, so it can host elements dragged onto a second monitor. */
+export function unionDisplayBounds(displays: readonly DisplayBounds[]): DisplayBounds {
+  if (displays.length === 0) return { x: 0, y: 0, width: 0, height: 0 };
+  const left = Math.min(...displays.map((display) => display.x));
+  const top = Math.min(...displays.map((display) => display.y));
+  const right = Math.max(...displays.map((display) => display.x + display.width));
+  const bottom = Math.max(...displays.map((display) => display.y + display.height));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
 const DEFAULT_ELEMENTS: Record<OverlayElementId, OverlayElementSettings> = {
   dpsChart: { enabled: false, opacity: 1, x: 860, y: 20, width: 462, height: 226 },
   personalDps: { enabled: false, opacity: 1, x: 862, y: 242, width: 161, height: 135 },
@@ -62,17 +101,23 @@ const DEFAULT_ELEMENTS: Record<OverlayElementId, OverlayElementSettings> = {
   toggles: { enabled: false, opacity: 1, x: 1430, y: 840, width: 280, height: 60 },
 };
 
-export function defaultOverlaySettings(bounds: DisplayBounds): OverlaySettings {
-  return normalizeOverlaySettings({ schemaVersion: 4 }, bounds);
+export function defaultOverlaySettings(
+  bounds: DisplayBounds,
+  primaryOffset: PrimaryDisplayOffset = ZERO_OFFSET,
+  displays: readonly DisplayInfo[] = NO_DISPLAYS,
+): OverlaySettings {
+  return normalizeOverlaySettings({ schemaVersion: SCHEMA_VERSION }, bounds, primaryOffset, displays);
 }
 
 export async function loadOverlaySettings(
   settingsPath: string | undefined,
   bounds: DisplayBounds,
+  primaryOffset: PrimaryDisplayOffset = ZERO_OFFSET,
+  displays: readonly DisplayInfo[] = NO_DISPLAYS,
 ): Promise<OverlaySettings> {
   return loadJsonSettings(await resolveSettingsPath(settingsPath),
-    (candidate) => normalizeOverlaySettings(candidate, bounds),
-    () => defaultOverlaySettings(bounds));
+    (candidate) => normalizeOverlaySettings(candidate, bounds, primaryOffset, displays),
+    () => defaultOverlaySettings(bounds, primaryOffset, displays));
 }
 
 export async function saveOverlaySettings(settings: OverlaySettings, settingsPath?: string): Promise<void> {
@@ -81,9 +126,18 @@ export async function saveOverlaySettings(settings: OverlaySettings, settingsPat
   await writeFile(target, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
 }
 
-export function normalizeOverlaySettings(candidate: unknown, bounds: DisplayBounds): OverlaySettings {
+export function normalizeOverlaySettings(
+  candidate: unknown,
+  bounds: DisplayBounds,
+  primaryOffset: PrimaryDisplayOffset = ZERO_OFFSET,
+  displays: readonly DisplayInfo[] = NO_DISPLAYS,
+): OverlaySettings {
   const parsed = candidate && typeof candidate === "object" ? candidate as Record<string, unknown> : {};
-  const source = parsed.schemaVersion === 4 ? parsed : {};
+  const isLegacySingleDisplay = parsed.schemaVersion === LEGACY_SINGLE_DISPLAY_SCHEMA_VERSION;
+  const source = isLegacySingleDisplay || parsed.schemaVersion === SCHEMA_VERSION ? parsed : {};
+  // Legacy (pre-v5) x/y were relative to the primary display; re-express them relative to the
+  // union-of-displays origin this schema uses so saved layouts don't jump to a different monitor.
+  const legacyOffset = isLegacySingleDisplay ? primaryOffset : ZERO_OFFSET;
   const sourceElements = source.elements && typeof source.elements === "object"
     ? source.elements as Record<string, unknown>
     : {};
@@ -92,29 +146,106 @@ export function normalizeOverlaySettings(candidate: unknown, bounds: DisplayBoun
     const value = sourceElements[id] && typeof sourceElements[id] === "object"
       ? sourceElements[id] as Record<string, unknown>
       : {};
-    const width = clampNumber(value.width, defaults.width, 160, Math.max(160, bounds.width));
+    // "Lock to this screen" narrows the element's clamp rect from the whole (multi-monitor) window
+    // down to just that one display. If the locked display isn't among the currently-connected
+    // ones (e.g. unplugged since it was locked), drop the lock rather than clamp against a display
+    // that no longer exists — it falls back to normal whole-window bounds.
+    const lockedDisplay = typeof value.lockedDisplayId === "number"
+      ? displays.find((display) => display.id === value.lockedDisplayId)
+      : undefined;
+    // `bounds.x`/`bounds.y` are the union's ABSOLUTE screen origin (only meaningful for placing the
+    // window itself) — element coordinates are window-local, always starting at (0, 0), so the
+    // unlocked clamp origin is 0, not `bounds.x`. `displays[].x/y` are already window-local (bun
+    // converts them at the same point it computes `primaryOffset`), so the locked case can use them
+    // directly.
+    const clampOriginX = lockedDisplay?.x ?? 0;
+    const clampOriginY = lockedDisplay?.y ?? 0;
+    const clampWidth = lockedDisplay?.width ?? bounds.width;
+    const clampHeight = lockedDisplay?.height ?? bounds.height;
+    const width = clampNumber(value.width, defaults.width, 160, Math.max(160, clampWidth));
     const minimumHeight = id === "health" || id === "mana" || id === "characterXp" || id === "jobXp"
       ? 24
       : id === "weight" || id === "buffs" || id === "debuffs" || id === "toggles" ? 40 : 100;
-    const height = clampNumber(value.height, defaults.height, minimumHeight, Math.max(minimumHeight, bounds.height));
+    const height = clampNumber(value.height, defaults.height, minimumHeight, Math.max(minimumHeight, clampHeight));
     return [id, {
       enabled: typeof value.enabled === "boolean" ? value.enabled : defaults.enabled,
       opacity: normalizeOpacity(value.opacity),
-      x: clampNumber(value.x, defaults.x, 0, Math.max(0, bounds.width - width)),
-      y: clampNumber(value.y, defaults.y, 0, Math.max(0, bounds.height - height)),
+      x: resolveCoordinate(
+        value.x, defaults.x + primaryOffset.x, legacyOffset.x,
+        clampOriginX, Math.max(clampOriginX, clampOriginX + clampWidth - width),
+      ),
+      y: resolveCoordinate(
+        value.y, defaults.y + primaryOffset.y, legacyOffset.y,
+        clampOriginY, Math.max(clampOriginY, clampOriginY + clampHeight - height),
+      ),
       width,
       height,
+      anchor: normalizeAnchor(id, value.anchor),
+      lockedDisplayId: lockedDisplay?.id,
+      growthDirection: normalizeGrowthDirection(value.growthDirection),
+      fillColor: normalizeFillColor(value.fillColor),
     }];
   })) as unknown as Record<OverlayElementId, OverlayElementSettings>;
+  const settled = settleAnchors(dropCyclicAnchors(elements));
   const shortcuts = normalizeShortcuts(source);
   return {
-    schemaVersion: 4,
+    schemaVersion: SCHEMA_VERSION,
     locked: typeof source.locked === "boolean" ? source.locked : false,
     shortcuts,
-    elements,
+    elements: settled,
     meterStatType: normalizeMeterStatType(source.meterStatType),
     requiredStatuses: normalizeRequiredStatuses(source.requiredStatuses),
   };
+}
+
+function normalizeAnchor(id: OverlayElementId, value: unknown): OverlayElementAnchor | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = value as Record<string, unknown>;
+  const parentId = typeof raw.parentId === "string" && (OVERLAY_ELEMENT_IDS as readonly string[]).includes(raw.parentId)
+    ? raw.parentId as OverlayElementId
+    : undefined;
+  if (!parentId || parentId === id) return undefined;
+  return {
+    parentId,
+    offsetX: typeof raw.offsetX === "number" && Number.isFinite(raw.offsetX) ? Math.round(raw.offsetX) : 0,
+    offsetY: typeof raw.offsetY === "number" && Number.isFinite(raw.offsetY) ? Math.round(raw.offsetY) : 0,
+    matchWidth: typeof raw.matchWidth === "boolean" ? raw.matchWidth : false,
+    matchHeight: typeof raw.matchHeight === "boolean" ? raw.matchHeight : false,
+  };
+}
+
+const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
+
+function normalizeFillColor(value: unknown): string | undefined {
+  return typeof value === "string" && HEX_COLOR_PATTERN.test(value) ? value.toLowerCase() : undefined;
+}
+
+function normalizeGrowthDirection(value: unknown): StatusGrowthDirection | undefined {
+  return typeof value === "string" && (STATUS_GROWTH_DIRECTIONS as readonly string[]).includes(value)
+    ? value as StatusGrowthDirection
+    : undefined;
+}
+
+/** Untrusted (loaded-from-disk) anchors can encode a cycle; strip any anchor that would. */
+function dropCyclicAnchors(elements: ElementsById): ElementsById {
+  let result = elements;
+  for (const id of OVERLAY_ELEMENT_IDS) {
+    if (result[id]?.anchor && hasAnchorCycle(result, id)) {
+      result = { ...result, [id]: { ...result[id]!, anchor: undefined } };
+    }
+  }
+  return result;
+}
+
+function resolveCoordinate(
+  raw: unknown,
+  fallback: number,
+  legacyOffset: number,
+  minimum: number,
+  maximum: number,
+): number {
+  const base = typeof raw === "number" && Number.isFinite(raw) ? raw + legacyOffset : fallback;
+  return Math.round(Math.max(minimum, Math.min(maximum, base)));
 }
 
 function normalizeRequiredStatuses(value: unknown): Record<RequiredStatusCategory, string[]> {

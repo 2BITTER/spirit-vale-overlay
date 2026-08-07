@@ -9,7 +9,9 @@ import type { ChartRange, ChartRenderResult } from "@spiritvale/ui-core/interact
 
 import type { FishNetActiveStatus } from "@kar-mi/spirit-vale-tools-combat";
 import {
+  OVERLAY_ELEMENT_IDS,
   OVERLAY_ELEMENT_LABELS,
+  STATUS_GROWTH_DIRECTIONS,
   type OverlayElementId,
   type OverlayElementSettings,
   type OverlayCharacterState,
@@ -19,7 +21,11 @@ import {
   type OverlayResource,
   type OverlayRpc,
   type OverlayStatusState,
+  type StatusGrowthDirection,
 } from "../app-types.ts";
+import { descendantsOf, resolveAnchoredLayout, type ElementsById } from "../anchors.ts";
+import { snapPosition, type Rect } from "../snap.ts";
+import { containingDisplay } from "../displays.ts";
 import { resourceFill } from "../personal-resources.ts";
 import { ewmaSeries } from "@kar-mi/spirit-vale-tools-metrics";
 
@@ -33,7 +39,19 @@ const MIN_COMPACT_ELEMENT_HEIGHT = 40;
 const FLASH_REMAINING_FRACTION = 0.15;
 const FLASH_MINIMUM_DURATION_MS = 59_000;
 const GRID_SIZE = 10;
+const SNAP_THRESHOLD_PX = 8;
+/** Pointer movement below this counts as a click (select) rather than a drag. */
+const CLICK_MOVE_THRESHOLD_PX = 4;
 const RESIZE_EDGES = ["n", "ne", "e", "se", "s", "sw", "w", "nw"] as const;
+/** Default translucency for a custom resource fill color, matching the built-in `--resource-color` values. */
+const RESOURCE_FILL_ALPHA = 0.74;
+
+function hexToRgba(hex: string, alpha: number): string {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
 const CLASS_ICON_BY_ARCHETYPE: Readonly<Record<number, string>> = {
   0: "warrior",
   1: "mage",
@@ -71,6 +89,22 @@ const characterState = signal<OverlayCharacterState | undefined>(undefined);
 const statusState = signal<OverlayStatusState | undefined>(undefined);
 const meterState = signal<OverlayMeterState | undefined>(undefined);
 const gridEnabled = signal(false);
+const snapEnabled = signal(false);
+/** The element whose options are shown in the central inspector panel; undefined when nothing is selected. */
+const selectedElementId = signal<OverlayElementId | undefined>(undefined);
+/**
+ * Where the user last dragged the inspector panel to, by its header-grab point, in window
+ * coordinates. Undefined means "use the default centered-on-primary-display position." Lives for
+ * the session only (not persisted) — it's an editing convenience, not part of the saved layout.
+ */
+const panelPosition = signal<{ x: number; y: number } | undefined>(undefined);
+/**
+ * Full cascaded layout for every element affected by the in-progress drag/resize (the dragged
+ * element plus everything anchored to it, transitively), or undefined when nothing is dragging.
+ * Lives at module scope, not per-element state, so an anchored child re-renders from its parent's
+ * gesture without the parent needing to know its children exist.
+ */
+const dragPreview = signal<ElementsById | undefined>(undefined);
 
 const rpc = Electroview.defineRPC<OverlayRpc>({
   handlers: { requests: {}, messages: {
@@ -96,10 +130,15 @@ function App() {
   if (!next) return <main class="overlay-root" />;
   return (
     <main class={next.locked ? "overlay-root" : "overlay-root editing"}>
-      {!next.locked && <div class="edit-scrim" />}
+      {!next.locked && (
+        <div class="edit-scrim" onPointerDown={() => { selectedElementId.value = undefined; }} />
+      )}
       {!next.locked && gridEnabled.value && <div class="grid-overlay" aria-hidden="true" />}
       {!next.locked && (
-        <div class="edit-controls">
+        <div
+          class="edit-controls"
+          style={{ left: `${next.primaryDisplay.x + next.primaryDisplay.width / 2}px`, top: `${next.primaryDisplay.y + 20}px` }}
+        >
           <p class="edit-hint">Drag elements to arrange the overlay. Press F11 to lock or unlock.</p>
           <div class="edit-buttons">
             <button
@@ -109,10 +148,18 @@ function App() {
             >
               {gridEnabled.value ? "Grid: On" : "Grid: Off"}
             </button>
+            <button
+              class={snapEnabled.value ? "lock-pill snap-pill active" : "lock-pill snap-pill"}
+              type="button"
+              onClick={() => { snapEnabled.value = !snapEnabled.value; }}
+            >
+              {snapEnabled.value ? "Snap: On" : "Snap: Off"}
+            </button>
             <button class="lock-pill" type="button" onClick={() => void setLocked(true)}>Lock overlay</button>
           </div>
         </div>
       )}
+      {!next.locked && <ElementInspectorPanel next={next} selectedId={selectedElementId.value} />}
       <OverlayElement id="dpsChart" settings={next.elements.dpsChart} locked={next.locked}>
         <DpsChartElement />
       </OverlayElement>
@@ -120,16 +167,16 @@ function App() {
         <PersonalDpsElement />
       </OverlayElement>
       <OverlayElement id="health" settings={next.elements.health} locked={next.locked}>
-        <CharacterResourceElement kind="health" />
+        <CharacterResourceElement kind="health" fillColor={next.elements.health.fillColor} />
       </OverlayElement>
       <OverlayElement id="mana" settings={next.elements.mana} locked={next.locked}>
-        <CharacterResourceElement kind="mana" />
+        <CharacterResourceElement kind="mana" fillColor={next.elements.mana.fillColor} />
       </OverlayElement>
       <OverlayElement id="characterXp" settings={next.elements.characterXp} locked={next.locked}>
-        <CharacterResourceElement kind="character-xp" />
+        <CharacterResourceElement kind="character-xp" fillColor={next.elements.characterXp.fillColor} />
       </OverlayElement>
       <OverlayElement id="jobXp" settings={next.elements.jobXp} locked={next.locked}>
-        <CharacterResourceElement kind="job-xp" />
+        <CharacterResourceElement kind="job-xp" fillColor={next.elements.jobXp.fillColor} />
       </OverlayElement>
       <OverlayElement id="weight" settings={next.elements.weight} locked={next.locked}>
         <WeightElement />
@@ -190,55 +237,83 @@ function StatusOverlayElement({
     : false;
   return (
     <OverlayElement id={id} settings={settings} locked={locked} warn={warn}>
-      <StatusGridElement statuses={next?.[category]} flashExpiring={flashExpiring} />
+      <StatusGridElement statuses={next?.[category]} flashExpiring={flashExpiring} direction={settings.growthDirection} />
     </OverlayElement>
   );
 }
 
 function OverlayElement({ id, settings, locked, warn, children }: OverlayElementProps) {
   const [gesture, setGesture] = useState<PointerGesture>();
-  const [preview, setPreview] = useState<ElementRect>();
   if (locked && !settings.enabled) return null;
-  const rect = preview ?? settings;
+  const rect = dragPreview.value?.[id] ?? settings;
+  const selected = selectedElementId.value === id;
   const className = [
     "overlay-element",
     !settings.enabled && "hidden-preview",
     warn && settings.enabled && "missing-statuses",
+    !locked && selected && "selected",
     gesture?.kind === "resize" ? "resizing" : gesture?.kind === "drag" ? "dragging" : undefined,
   ].filter(Boolean).join(" ");
+  // Every element reads its rect from the shared `dragPreview` record rather than local state, so
+  // dragging the parent of an anchored element re-renders the child too, live, not just on release.
+  const preview = (next: ElementRect): void => {
+    dragPreview.value = resolveAnchoredLayout(controlState.value!.elements, id, next);
+  };
+  // Anchored descendants move with `id` during its drag (see `preview` above), so snapping to one
+  // of them would be chasing a target that's chasing the pointer right back — a feedback loop.
+  const snapTargets = (): readonly Rect[] => {
+    const elements = controlState.value!.elements;
+    const excluded = new Set<OverlayElementId>([id, ...descendantsOf(elements, id)]);
+    return OVERLAY_ELEMENT_IDS.filter((other) => !excluded.has(other)).map((other) => elements[other]);
+  };
+  // "Lock to this screen" narrows drag/resize to just that one display; otherwise the whole
+  // (possibly multi-monitor) window is fair game, same as before that option existed.
+  const clampBounds = (): Rect => {
+    const whole = { x: 0, y: 0, width: window.innerWidth, height: window.innerHeight };
+    if (settings.lockedDisplayId === undefined) return whole;
+    return controlState.value!.displays.find((display) => display.id === settings.lockedDisplayId) ?? whole;
+  };
   const move = (event: PointerEvent): void => {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     const dx = event.clientX - gesture.originX;
     const dy = event.clientY - gesture.originY;
-    setPreview(gesture.kind === "drag"
-      ? dragRect(gesture.start, dx, dy)
-      : resizeRect(gesture.start, gesture.edge, dx, dy, id));
+    preview(gesture.kind === "drag"
+      ? dragRect(gesture.start, dx, dy, snapTargets(), snapEnabled.value, clampBounds())
+      : resizeRect(gesture.start, gesture.edge, dx, dy, id, clampBounds()));
   };
   const finish = (event: PointerEvent): void => {
     if (!gesture || event.pointerId !== gesture.pointerId) return;
     const dx = event.clientX - gesture.originX;
     const dy = event.clientY - gesture.originY;
+    if (gesture.kind === "drag" && Math.hypot(dx, dy) < CLICK_MOVE_THRESHOLD_PX) {
+      // Barely moved — treat as a click: select it for the inspector panel, don't write a position.
+      setGesture(undefined);
+      dragPreview.value = undefined;
+      selectedElementId.value = id;
+      return;
+    }
     const finalRect = gesture.kind === "drag"
-      ? dragRect(gesture.start, dx, dy)
-      : resizeRect(gesture.start, gesture.edge, dx, dy, id);
+      ? dragRect(gesture.start, dx, dy, snapTargets(), snapEnabled.value, clampBounds())
+      : resizeRect(gesture.start, gesture.edge, dx, dy, id, clampBounds());
     const wasResize = gesture.kind === "resize";
     setGesture(undefined);
-    setPreview(finalRect);
+    preview(finalRect);
+    selectedElementId.value = id;
     const request = wasResize
       ? electroview.rpc?.request.setElementBounds({ id, ...finalRect })
       : electroview.rpc?.request.setElementPosition({ id, x: finalRect.x, y: finalRect.y });
     if (!request) {
-      setPreview(undefined);
+      dragPreview.value = undefined;
       return;
     }
     void request.then(
       (next) => {
         controlState.value = next;
-        setPreview(undefined);
+        dragPreview.value = undefined;
       },
       () => {
         // Restore the last authoritative position if the update could not be saved.
-        setPreview(undefined);
+        dragPreview.value = undefined;
       },
     );
   };
@@ -256,7 +331,6 @@ function OverlayElement({ id, settings, locked, warn, children }: OverlayElement
         if (locked || event.button !== 0) return;
         event.currentTarget.setPointerCapture(event.pointerId);
         const start = { x: settings.x, y: settings.y, width: settings.width, height: settings.height };
-        setPreview(start);
         setGesture({ kind: "drag", pointerId: event.pointerId, originX: event.clientX, originY: event.clientY, start });
       }}
       onContextMenu={(event) => {
@@ -269,7 +343,7 @@ function OverlayElement({ id, settings, locked, warn, children }: OverlayElement
       onPointerUp={finish}
       onPointerCancel={() => {
         setGesture(undefined);
-        setPreview(undefined);
+        dragPreview.value = undefined;
       }}
     >
       <div class="overlay-surface" style={`--element-background-alpha:${settings.opacity * 0.76}`}>
@@ -277,30 +351,7 @@ function OverlayElement({ id, settings, locked, warn, children }: OverlayElement
       </div>
       {!locked && !settings.enabled && <span class="hidden-indicator">Hidden</span>}
       {!locked && <span class="element-title-badge">{OVERLAY_ELEMENT_LABELS[id]}</span>}
-      {!locked && (
-        <label
-          class="element-opacity-control"
-          onPointerDown={(event) => event.stopPropagation()}
-        >
-          <span>Tile opacity</span>
-          <output>{Math.round(settings.opacity * 100)}%</output>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.05"
-            value={settings.opacity}
-            onInput={(event) => {
-              const request = electroview.rpc?.request.setElementOpacity({
-                id,
-                opacity: event.currentTarget.valueAsNumber,
-              });
-              void request?.then((next) => { controlState.value = next; });
-            }}
-          />
-        </label>
-      )}
-      {!locked && RESIZE_EDGES.map((edge) => (
+      {!locked && selected && RESIZE_EDGES.map((edge) => (
         <span
           key={edge}
           class={`resize-handle resize-${edge}`}
@@ -310,7 +361,6 @@ function OverlayElement({ id, settings, locked, warn, children }: OverlayElement
             event.stopPropagation();
             event.currentTarget.setPointerCapture(event.pointerId);
             const start = { x: settings.x, y: settings.y, width: settings.width, height: settings.height };
-            setPreview(start);
             setGesture({
               kind: "resize",
               pointerId: event.pointerId,
@@ -326,17 +376,192 @@ function OverlayElement({ id, settings, locked, warn, children }: OverlayElement
   );
 }
 
-function dragRect(start: ElementRect, dx: number, dy: number): ElementRect {
-  const x = clamp(start.x + dx, 0, Math.max(0, window.innerWidth - start.width));
-  const y = clamp(start.y + dy, 0, Math.max(0, window.innerHeight - start.height));
-  return {
-    ...start,
-    x: gridEnabled.value ? snapToGrid(x) : x,
-    y: gridEnabled.value ? snapToGrid(y) : y,
-  };
+/**
+ * Central panel for whichever element is selected — opacity, anchor, and visibility all in one
+ * place, rather than a floating control per element (which overlap badly once elements sit close
+ * together, e.g. an anchored group). Click an element (without dragging it) to select it.
+ */
+function ElementInspectorPanel({ next, selectedId }: { next: OverlayControlState; selectedId: OverlayElementId | undefined }) {
+  const [headerDrag, setHeaderDrag] = useState<{ pointerId: number; originX: number; originY: number; start: { x: number; y: number } }>();
+  if (!selectedId) return null;
+  const settings = next.elements[selectedId];
+  const anchor = settings.anchor;
+  // Anchoring to a descendant of this element (or to itself) would create a cycle.
+  const unavailable = new Set<OverlayElementId>([selectedId, ...descendantsOf(next.elements, selectedId)]);
+  const position = panelPosition.value
+    ?? { x: next.primaryDisplay.x + next.primaryDisplay.width / 2, y: next.primaryDisplay.y + next.primaryDisplay.height / 2 };
+  return (
+    <div
+      class="element-inspector-panel"
+      style={{ left: `${position.x}px`, top: `${position.y}px` }}
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div
+        class={headerDrag ? "inspector-header dragging" : "inspector-header"}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          setHeaderDrag({ pointerId: event.pointerId, originX: event.clientX, originY: event.clientY, start: position });
+        }}
+        onPointerMove={(event) => {
+          if (!headerDrag || event.pointerId !== headerDrag.pointerId) return;
+          panelPosition.value = {
+            x: headerDrag.start.x + (event.clientX - headerDrag.originX),
+            y: headerDrag.start.y + (event.clientY - headerDrag.originY),
+          };
+        }}
+        onPointerUp={() => setHeaderDrag(undefined)}
+        onPointerCancel={() => setHeaderDrag(undefined)}
+      >
+        <span>{OVERLAY_ELEMENT_LABELS[selectedId]}</span>
+        <button
+          type="button"
+          class="inspector-close"
+          aria-label="Close"
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={() => { selectedElementId.value = undefined; }}
+        >
+          ×
+        </button>
+      </div>
+      <label class="inspector-row">
+        <span>Tile opacity</span>
+        <output>{Math.round(settings.opacity * 100)}%</output>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.05"
+          value={settings.opacity}
+          onInput={(event) => {
+            const request = electroview.rpc?.request.setElementOpacity({
+              id: selectedId,
+              opacity: event.currentTarget.valueAsNumber,
+            });
+            void request?.then((updated) => { controlState.value = updated; });
+          }}
+        />
+      </label>
+      {(selectedId === "buffs" || selectedId === "debuffs" || selectedId === "toggles") && (
+        <label class="inspector-row">
+          <span>Grows</span>
+          <select
+            value={settings.growthDirection ?? "right"}
+            onChange={(event) => void setElementGrowthDirection(selectedId, event.currentTarget.value as StatusGrowthDirection)}
+          >
+            {STATUS_GROWTH_DIRECTIONS.map((direction) => (
+              <option key={direction} value={direction}>{GROWTH_DIRECTION_LABELS[direction]}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      {(selectedId === "health" || selectedId === "mana" || selectedId === "characterXp" || selectedId === "jobXp") && (
+        <label class="inspector-row">
+          <span>Bar color</span>
+          <span class="inspector-color-control">
+            <input
+              type="color"
+              value={settings.fillColor ?? RESOURCE_DEFAULT_COLOR[selectedId]}
+              onInput={(event) => void setElementColor(selectedId, event.currentTarget.value)}
+            />
+            {settings.fillColor && (
+              <button type="button" class="inspector-reset" onClick={() => void setElementColor(selectedId, undefined)}>
+                Reset
+              </button>
+            )}
+          </span>
+        </label>
+      )}
+      <label class="inspector-row">
+        <span>Anchor to</span>
+        <select
+          value={anchor?.parentId ?? ""}
+          onChange={(event) => {
+            const parentId = (event.currentTarget.value || undefined) as OverlayElementId | undefined;
+            void setElementAnchor(selectedId, parentId, anchor?.matchWidth ?? false, anchor?.matchHeight ?? false);
+          }}
+        >
+          <option value="">None (moves independently)</option>
+          {OVERLAY_ELEMENT_IDS.filter((other) => !unavailable.has(other)).map((other) => (
+            <option key={other} value={other}>{OVERLAY_ELEMENT_LABELS[other]}</option>
+          ))}
+        </select>
+      </label>
+      {anchor && (
+        <div class="inspector-row inspector-match">
+          <label>
+            <input
+              type="checkbox"
+              checked={anchor.matchWidth}
+              onChange={(event) => void setElementAnchor(selectedId, anchor.parentId, event.currentTarget.checked, anchor.matchHeight)}
+            />
+            Match width
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={anchor.matchHeight}
+              onChange={(event) => void setElementAnchor(selectedId, anchor.parentId, anchor.matchWidth, event.currentTarget.checked)}
+            />
+            Match height
+          </label>
+        </div>
+      )}
+      {next.displays.length > 1 && (
+        <label class="inspector-row inspector-toggle">
+          <input
+            type="checkbox"
+            checked={settings.lockedDisplayId !== undefined}
+            onChange={(event) => {
+              const displayId = event.currentTarget.checked
+                ? containingDisplay({ x: settings.x + settings.width / 2, y: settings.y + settings.height / 2 }, next.displays)?.id
+                : undefined;
+              void setElementDisplayLock(selectedId, displayId);
+            }}
+          />
+          Lock to current screen
+        </label>
+      )}
+      <label class="inspector-row inspector-toggle">
+        <input
+          type="checkbox"
+          checked={settings.enabled}
+          onChange={() => void setElementEnabled(selectedId, !settings.enabled)}
+        />
+        Visible
+      </label>
+    </div>
+  );
 }
 
-function resizeRect(start: ElementRect, edge: ResizeEdge, dx: number, dy: number, id: OverlayElementId): ElementRect {
+function dragRect(
+  start: ElementRect,
+  dx: number,
+  dy: number,
+  targets: readonly Rect[],
+  snapEnabledNow: boolean,
+  clampBounds: Rect,
+): ElementRect {
+  const rawX = clamp(start.x + dx, clampBounds.x, Math.max(clampBounds.x, clampBounds.x + clampBounds.width - start.width));
+  const rawY = clamp(start.y + dy, clampBounds.y, Math.max(clampBounds.y, clampBounds.y + clampBounds.height - start.height));
+  const snapped = snapEnabledNow
+    ? snapPosition({ x: rawX, y: rawY, width: start.width, height: start.height }, targets, SNAP_THRESHOLD_PX)
+    : undefined;
+  // An edge/center snap on an axis wins over grid-snap on that axis — otherwise grid rounding
+  // would nudge a just-snapped edge a few px off, defeating the point of snapping.
+  const x = snapped && snapped.x !== rawX ? snapped.x : (gridEnabled.value ? snapToGrid(rawX) : rawX);
+  const y = snapped && snapped.y !== rawY ? snapped.y : (gridEnabled.value ? snapToGrid(rawY) : rawY);
+  return { ...start, x, y };
+}
+
+function resizeRect(
+  start: ElementRect,
+  edge: ResizeEdge,
+  dx: number,
+  dy: number,
+  id: OverlayElementId,
+  clampBounds: Rect,
+): ElementRect {
   let left = start.x;
   let top = start.y;
   let right = start.x + start.width;
@@ -346,10 +571,10 @@ function resizeRect(start: ElementRect, edge: ResizeEdge, dx: number, dy: number
     : id === "weight" || id === "buffs" || id === "debuffs" || id === "toggles"
       ? MIN_COMPACT_ELEMENT_HEIGHT
       : MIN_ELEMENT_HEIGHT;
-  if (edge.includes("w")) left = clamp(start.x + dx, 0, right - MIN_ELEMENT_WIDTH);
-  if (edge.includes("e")) right = clamp(start.x + start.width + dx, left + MIN_ELEMENT_WIDTH, window.innerWidth);
-  if (edge.includes("n")) top = clamp(start.y + dy, 0, bottom - minimumHeight);
-  if (edge.includes("s")) bottom = clamp(start.y + start.height + dy, top + minimumHeight, window.innerHeight);
+  if (edge.includes("w")) left = clamp(start.x + dx, clampBounds.x, right - MIN_ELEMENT_WIDTH);
+  if (edge.includes("e")) right = clamp(start.x + start.width + dx, left + MIN_ELEMENT_WIDTH, clampBounds.x + clampBounds.width);
+  if (edge.includes("n")) top = clamp(start.y + dy, clampBounds.y, bottom - minimumHeight);
+  if (edge.includes("s")) bottom = clamp(start.y + start.height + dy, top + minimumHeight, clampBounds.y + clampBounds.height);
   if (gridEnabled.value) {
     left = snapToGrid(left);
     top = snapToGrid(top);
@@ -542,7 +767,9 @@ function XpChartElement() {
 
 type ResourceKind = "health" | "mana" | "character-xp" | "job-xp";
 
-function ResourceElement({ kind, resource }: { kind: ResourceKind; resource: OverlayResource | undefined }) {
+function ResourceElement(
+  { kind, resource, fillColor }: { kind: ResourceKind; resource: OverlayResource | undefined; fillColor?: string },
+) {
   const label = kind === "health" ? "HP"
     : kind === "mana" ? "MP"
     : kind === "character-xp" ? "XP"
@@ -553,7 +780,9 @@ function ResourceElement({ kind, resource }: { kind: ResourceKind; resource: Ove
   return (
     <div
       class={`resource-value resource-${kind}${resource ? "" : " resource-waiting"}`}
-      style={`--resource-fill:${resource ? resourceFill(resource) : 0}%`}
+      style={`--resource-fill:${resource ? resourceFill(resource) : 0}%;${
+        fillColor ? `--resource-color:${hexToRgba(fillColor, RESOURCE_FILL_ALPHA)};` : ""
+      }`}
       aria-label={description}
     >
       <strong class="resource-label">{label}</strong>
@@ -568,13 +797,13 @@ function ResourceElement({ kind, resource }: { kind: ResourceKind; resource: Ove
   );
 }
 
-function CharacterResourceElement({ kind }: { kind: ResourceKind }) {
+function CharacterResourceElement({ kind, fillColor }: { kind: ResourceKind; fillColor?: string }) {
   const next = characterState.value;
   const resource = kind === "health" ? next?.health
     : kind === "mana" ? next?.mana
     : kind === "character-xp" ? next?.characterXp
     : next?.jobXp;
-  return <ResourceElement kind={kind} resource={resource} />;
+  return <ResourceElement kind={kind} resource={resource} fillColor={fillColor} />;
 }
 
 function PartyRankingElement() {
@@ -611,8 +840,32 @@ function PartyRankingElement() {
   );
 }
 
+const GROWTH_DIRECTION_FLEX: Record<StatusGrowthDirection, string> = {
+  right: "row",
+  left: "row-reverse",
+  down: "column",
+  up: "column-reverse",
+};
+const GROWTH_DIRECTION_LABELS: Record<StatusGrowthDirection, string> = {
+  right: "→ Right (default)",
+  left: "← Left",
+  down: "↓ Down",
+  up: "↑ Up",
+};
+/** Hex equivalents of each resource's default `--resource-color`, for the color picker's fallback value. */
+const RESOURCE_DEFAULT_COLOR: Partial<Record<OverlayElementId, string>> = {
+  health: "#c2333d",
+  mana: "#2d69cd",
+  characterXp: "#e0b22a",
+  jobXp: "#2d69cd",
+};
+
 function StatusGridElement(
-  { statuses, flashExpiring }: { statuses: FishNetActiveStatus[] | undefined; flashExpiring?: boolean },
+  { statuses, flashExpiring, direction }: {
+    statuses: FishNetActiveStatus[] | undefined;
+    flashExpiring?: boolean;
+    direction?: StatusGrowthDirection;
+  },
 ) {
   const list = statuses ?? [];
   if (list.length === 0) {
@@ -623,7 +876,7 @@ function StatusGridElement(
     );
   }
   return (
-    <div class="status-grid">
+    <div class="status-grid" style={{ flexDirection: GROWTH_DIRECTION_FLEX[direction ?? "right"] }}>
       {list.map((status) =>
         <StatusCell key={status.statusId} status={status} flashExpiring={flashExpiring} />)}
     </div>
@@ -699,6 +952,31 @@ function setLocked(locked: boolean): Promise<void> {
 
 function setElementEnabled(id: OverlayElementId, enabled: boolean): Promise<void> {
   return electroview.rpc?.request.setElementEnabled({ id, enabled }).then((next) => { controlState.value = next; }) ?? Promise.resolve();
+}
+
+function setElementAnchor(
+  id: OverlayElementId,
+  parentId: OverlayElementId | undefined,
+  matchWidth: boolean,
+  matchHeight: boolean,
+): Promise<void> {
+  return electroview.rpc?.request.setElementAnchor({ id, parentId, matchWidth, matchHeight })
+    .then((next) => { controlState.value = next; }) ?? Promise.resolve();
+}
+
+function setElementDisplayLock(id: OverlayElementId, displayId: number | undefined): Promise<void> {
+  return electroview.rpc?.request.setElementDisplayLock({ id, displayId })
+    .then((next) => { controlState.value = next; }) ?? Promise.resolve();
+}
+
+function setElementGrowthDirection(id: OverlayElementId, direction: StatusGrowthDirection): Promise<void> {
+  return electroview.rpc?.request.setElementGrowthDirection({ id, direction })
+    .then((next) => { controlState.value = next; }) ?? Promise.resolve();
+}
+
+function setElementColor(id: OverlayElementId, color: string | undefined): Promise<void> {
+  return electroview.rpc?.request.setElementColor({ id, color })
+    .then((next) => { controlState.value = next; }) ?? Promise.resolve();
 }
 
 

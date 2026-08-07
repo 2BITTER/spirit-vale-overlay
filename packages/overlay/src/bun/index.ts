@@ -41,8 +41,12 @@ import {
   normalizeSingleShortcut,
   normalizeOverlaySettings,
   saveOverlaySettings,
+  unionDisplayBounds,
+  type DisplayInfo,
   type OverlayElementId,
+  type PrimaryDisplayOffset,
 } from "../settings.ts";
+import { anchorOffset, repositionElement } from "../anchors.ts";
 
 const LIVE_LOG_POLL_MS = 250;
 const METER_PUBLISH_MS = 1_000;
@@ -82,8 +86,25 @@ export interface OverlayWindowOptions {
 }
 
 export async function createOverlayWindow(options: OverlayWindowOptions) {
-  const bounds = Screen.getPrimaryDisplay().bounds;
-  let settings = await loadOverlaySettings(options.settingsPath, bounds);
+  // The overlay window spans every display (not just the primary one) so elements can be dragged
+  // onto a second monitor. Element x/y are stored relative to this union's origin; `primaryOffset`
+  // translates the primary display's own origin into that space, used to keep freshly-defaulted
+  // elements and pre-v5 saved layouts (which assumed a single, primary-only window) landing on the
+  // primary display rather than at the union's top-left corner, which may be an unrelated monitor.
+  const displays = Screen.getAllDisplays();
+  const primary = displays.find((display) => display.isPrimary) ?? Screen.getPrimaryDisplay();
+  const bounds = unionDisplayBounds(displays.length > 0 ? displays.map((display) => display.bounds) : [primary.bounds]);
+  const primaryOffset: PrimaryDisplayOffset = { x: primary.bounds.x - bounds.x, y: primary.bounds.y - bounds.y };
+  // Same window-relative coordinate space as everything else, plus each display's stable id, so
+  // an element can be pinned ("lock to this screen") to whichever one it's currently on.
+  const displayInfos: DisplayInfo[] = (displays.length > 0 ? displays : [primary]).map((display) => ({
+    id: display.id,
+    x: display.bounds.x - bounds.x,
+    y: display.bounds.y - bounds.y,
+    width: display.bounds.width,
+    height: display.bounds.height,
+  }));
+  let settings = await loadOverlaySettings(options.settingsPath, bounds, primaryOffset, displayInfos);
   if (options.lockOnCreate) settings.locked = true;
   let characterState = options.getCharacterState();
   // One service aggregates DPS, TPS and HPS from the same events, retaining bounded per-encounter
@@ -139,20 +160,15 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
         setElementEnabled: ({ id, enabled }) => setElementEnabled(id, enabled),
         setElementPosition: ({ id, x, y }) => {
           const element = settings.elements[id];
-          settings = normalizeOverlaySettings({
-            ...settings,
-            elements: { ...settings.elements, [id]: { ...element, x, y } },
-          }, bounds);
+          const cascaded = repositionElement(settings.elements, id, { x, y, width: element.width, height: element.height });
+          settings = normalizeOverlaySettings({ ...settings, elements: cascaded }, bounds, primaryOffset, displayInfos);
           persist();
           publishControl();
           return controlState();
         },
         setElementBounds: ({ id, x, y, width, height }) => {
-          const element = settings.elements[id];
-          settings = normalizeOverlaySettings({
-            ...settings,
-            elements: { ...settings.elements, [id]: { ...element, x, y, width, height } },
-          }, bounds);
+          const cascaded = repositionElement(settings.elements, id, { x, y, width, height });
+          settings = normalizeOverlaySettings({ ...settings, elements: cascaded }, bounds, primaryOffset, displayInfos);
           persist();
           publishControl();
           return controlState();
@@ -162,7 +178,29 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
           settings = normalizeOverlaySettings({
             ...settings,
             elements: { ...settings.elements, [id]: { ...element, opacity } },
-          }, bounds);
+          }, bounds, primaryOffset, displayInfos);
+          persist();
+          publishControl();
+          return controlState();
+        },
+        setElementAnchor: ({ id, parentId, matchWidth, matchHeight }) => setElementAnchor(id, parentId, matchWidth, matchHeight),
+        setElementDisplayLock: ({ id, displayId }) => setElementDisplayLock(id, displayId),
+        setElementGrowthDirection: ({ id, direction }) => {
+          const element = settings.elements[id];
+          settings = normalizeOverlaySettings({
+            ...settings,
+            elements: { ...settings.elements, [id]: { ...element, growthDirection: direction } },
+          }, bounds, primaryOffset, displayInfos);
+          persist();
+          publishControl();
+          return controlState();
+        },
+        setElementColor: ({ id, color }) => {
+          const element = settings.elements[id];
+          settings = normalizeOverlaySettings({
+            ...settings,
+            elements: { ...settings.elements, [id]: { ...element, fillColor: color } },
+          }, bounds, primaryOffset, displayInfos);
           persist();
           publishControl();
           return controlState();
@@ -256,6 +294,8 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
       shortcutErrors: Object.fromEntries(shortcutErrors),
       overlayVisible,
       requiredStatuses: settings.requiredStatuses,
+      primaryDisplay: { x: primaryOffset.x, y: primaryOffset.y, width: primary.bounds.width, height: primary.bounds.height },
+      displays: displayInfos,
     };
   }
 
@@ -336,7 +376,39 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     settings = normalizeOverlaySettings({
       ...settings,
       elements: { ...settings.elements, [id]: { ...element, enabled } },
-    }, bounds);
+    }, bounds, primaryOffset, displayInfos);
+    persist();
+    publishControl();
+    return controlState();
+  }
+
+  function setElementAnchor(
+    id: OverlayElementId,
+    parentId: OverlayElementId | undefined,
+    matchWidth: boolean,
+    matchHeight: boolean,
+  ): OverlayControlState {
+    const element = settings.elements[id];
+    // Anchoring pins the element at its current on-screen position relative to the parent; it
+    // doesn't jump there. Clearing (parentId undefined) just leaves it wherever it last was.
+    const anchor = parentId
+      ? { parentId, ...anchorOffset(settings.elements, id, parentId), matchWidth, matchHeight }
+      : undefined;
+    settings = normalizeOverlaySettings({
+      ...settings,
+      elements: { ...settings.elements, [id]: { ...element, anchor } },
+    }, bounds, primaryOffset, displayInfos);
+    persist();
+    publishControl();
+    return controlState();
+  }
+
+  function setElementDisplayLock(id: OverlayElementId, displayId: number | undefined): OverlayControlState {
+    const element = settings.elements[id];
+    settings = normalizeOverlaySettings({
+      ...settings,
+      elements: { ...settings.elements, [id]: { ...element, lockedDisplayId: displayId } },
+    }, bounds, primaryOffset, displayInfos);
     persist();
     publishControl();
     return controlState();
@@ -346,7 +418,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     settings = normalizeOverlaySettings({
       ...settings,
       requiredStatuses: { ...settings.requiredStatuses, [category]: statusIds },
-    }, bounds);
+    }, bounds, primaryOffset, displayInfos);
     persist();
     publishControl();
     publishStatuses(relativeNowMs() ?? 0, true);
