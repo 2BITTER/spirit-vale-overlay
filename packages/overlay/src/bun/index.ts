@@ -10,7 +10,7 @@ import type { CharacterViewState } from "@kar-mi/spirit-vale-tools-character";
 import { loadBundledMobRewardCatalog } from "@kar-mi/spirit-vale-tools-rewards";
 import type { RateSnapshot } from "@kar-mi/spirit-vale-tools-metrics";
 import { SafeSaveQueue } from "@spiritvale/ui-core/safe-save";
-import { hideWindowFromTaskbar, setWindowClickThrough } from "@spiritvale/ui-core/win32";
+import { getForegroundProcess, hideWindowFromTaskbar, setWindowClickThrough } from "@spiritvale/ui-core/win32";
 import type { WindowPlacementStore } from "@spiritvale/ui-core/window-placement";
 import { DisposableStore, onceWindowEvent } from "@spiritvale/ui-core/window-lifecycle";
 import { BrowserView, BrowserWindow, GlobalShortcut, Screen } from "electrobun/bun";
@@ -49,6 +49,8 @@ import {
 import { anchorOffset, repositionElement } from "../anchors.ts";
 
 const LIVE_LOG_POLL_MS = 250;
+const AUTO_HIDE_POLL_MS = 400;
+const GAME_PROCESS_NAME = "spiritvale.exe";
 const METER_PUBLISH_MS = 1_000;
 /** Timeline buckets retained per encounter. Beyond this, adjacent buckets merge. */
 const TIMELINE_POINTS = 720;
@@ -124,6 +126,10 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
   let shuttingDown = false;
   let closedCallbackSent = false;
   let overlayVisible = true;
+  // Set whenever visibility is changed by the user directly (F9, or the Settings window's
+  // Hide/Show button), cleared when they manually show it again. While engaged, the auto-hide
+  // poll below leaves visibility alone entirely — refocusing the game must not undo a manual hide.
+  let manualHideEngaged = false;
   const shortcutRegistered = new Map<KeybindAction, boolean>();
   const shortcutErrors = new Map<KeybindAction, string>();
   const logClock = new OverlayLogClock();
@@ -205,10 +211,8 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
           publishControl();
           return controlState();
         },
-        setOverlayVisible: ({ visible }) => {
-          updateOverlayVisible(visible);
-          return controlState();
-        },
+        setOverlayVisible: ({ visible }) => setOverlayVisibleManually(visible),
+        setAutoHideWhenUnfocused: ({ enabled }) => updateAutoHideWhenUnfocused(enabled),
         setShortcut: ({ action, shortcut }) => setShortcut(action, shortcut),
         setRequiredStatuses: ({ category, statusIds }) => setRequiredStatuses(category, statusIds),
         resetXpTracker: () => {
@@ -248,6 +252,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
   }
 
   const pollTimer = setInterval(() => void pollLiveLog(), LIVE_LOG_POLL_MS);
+  const autoHideTimer = setInterval(() => checkAutoHide(), AUTO_HIDE_POLL_MS);
   unsubscribeCharacter = options.subscribeCharacter((next) => {
     characterState = next;
     const personalName = detectedPersonalName(characterState);
@@ -277,7 +282,8 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     getSettingsState: () => settingsState(),
     setLocked: updateLocked,
     setElementEnabled,
-    setOverlayVisible: updateOverlayVisible,
+    setOverlayVisible: (visible: boolean) => { setOverlayVisibleManually(visible); },
+    setAutoHideWhenUnfocused: updateAutoHideWhenUnfocused,
     setShortcut,
     setRequiredStatuses,
   };
@@ -296,6 +302,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
       requiredStatuses: settings.requiredStatuses,
       primaryDisplay: { x: primaryOffset.x, y: primaryOffset.y, width: primary.bounds.width, height: primary.bounds.height },
       displays: displayInfos,
+      autoHideWhenUnfocused: settings.autoHideWhenUnfocused,
     };
   }
 
@@ -309,6 +316,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
       shortcutErrors: control.shortcutErrors,
       overlayVisible: control.overlayVisible,
       requiredStatuses: control.requiredStatuses,
+      autoHideWhenUnfocused: control.autoHideWhenUnfocused,
     };
   }
 
@@ -460,6 +468,38 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     publishControl();
   }
 
+  /** Every user-facing visibility toggle (F9, the Settings window's Hide/Show button) goes through
+      here rather than `updateOverlayVisible` directly, so `manualHideEngaged` tracks it correctly. */
+  function setOverlayVisibleManually(visible: boolean): OverlayControlState {
+    manualHideEngaged = !visible;
+    updateOverlayVisible(visible);
+    return controlState();
+  }
+
+  function updateAutoHideWhenUnfocused(enabled: boolean): OverlayControlState {
+    settings.autoHideWhenUnfocused = enabled;
+    persist();
+    publishControl();
+    return controlState();
+  }
+
+  /** Polled on a timer. Only acts when auto-hide is on and the user hasn't manually hidden the
+      overlay. The game and this app's own windows (Settings, the Tools launcher, etc. — all one
+      process) count as the same "should be visible" bucket, since switching between them isn't
+      "tabbing away." Anything else hides it; switching back to either shows it again. */
+  function checkAutoHide(): void {
+    if (!settings.autoHideWhenUnfocused || manualHideEngaged) return;
+    const foreground = getForegroundProcess();
+    if (!foreground) return;
+    const isOwnApp = foreground.pid === process.pid;
+    const isGame = !isOwnApp && foreground.exeName.toLowerCase() === GAME_PROCESS_NAME;
+    if (isOwnApp || isGame) {
+      if (!overlayVisible) updateOverlayVisible(true);
+    } else if (overlayVisible) {
+      updateOverlayVisible(false);
+    }
+  }
+
   function cycleMeterStatType(): void {
     const currentIndex = METER_STAT_TYPE_CYCLE.indexOf(settings.meterStatType);
     const next = METER_STAT_TYPE_CYCLE[(currentIndex + 1) % METER_STAT_TYPE_CYCLE.length]!;
@@ -473,7 +513,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     const registered = GlobalShortcut.register(shortcut, () => {
       if (shuttingDown) return;
       if (action === "toggleLock") updateLocked(!settings.locked);
-      else if (action === "toggleOverlayVisible") updateOverlayVisible(!overlayVisible);
+      else if (action === "toggleOverlayVisible") setOverlayVisibleManually(!overlayVisible);
       else if (action === "cycleMeterStatType") cycleMeterStatType();
       else if (action === "openLiveDeathLog") {
         void options.onOpenLiveDeathLog?.();
@@ -616,6 +656,7 @@ export async function createOverlayWindow(options: OverlayWindowOptions) {
     shuttingDown = true;
     lifecycle.dispose();
     clearInterval(pollTimer);
+    clearInterval(autoHideTimer);
     unsubscribeCharacter();
     unsubscribeCharacter = () => {};
     unsubscribeXp();

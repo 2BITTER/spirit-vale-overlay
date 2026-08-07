@@ -94,6 +94,8 @@ export interface OverlayControlState {
   primaryDisplay: OverlayRect;
   /** Every connected display's rect, for the per-element "lock to this screen" option. */
   displays: OverlayDisplayInfo[];
+  /** Hides the overlay when neither the game nor this app has OS focus (e.g. tabbing to File Explorer). */
+  autoHideWhenUnfocused: boolean;
 }
 
 export interface OverlayCharacterState {
@@ -167,6 +169,7 @@ export interface OverlaySettingsState {
   shortcutErrors: Partial<Record<KeybindAction, string>>;
   overlayVisible: boolean;
   requiredStatuses: Record<RequiredStatusCategory, string[]>;
+  autoHideWhenUnfocused: boolean;
 }
 
 type OverlaySharedRequests = {
@@ -177,6 +180,7 @@ type OverlaySharedRequests = {
     response: OverlayControlState;
   };
   setOverlayVisible: { params: { visible: boolean }; response: OverlayControlState };
+  setAutoHideWhenUnfocused: { params: { enabled: boolean }; response: OverlayControlState };
   setShortcut: { params: { action: KeybindAction; shortcut: string }; response: OverlayControlState };
   setRequiredStatuses: {
     params: { category: RequiredStatusCategory; statusIds: string[] };

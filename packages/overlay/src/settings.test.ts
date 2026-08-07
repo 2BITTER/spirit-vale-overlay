@@ -461,6 +461,42 @@ describe("overlay settings", () => {
       expect(reloaded.elements.mana.fillColor).toBe("#2d69cd");
     });
   });
+
+  describe("auto-hide when unfocused", () => {
+    test("defaults to false", () => {
+      const settings = normalizeOverlaySettings({ schemaVersion: 5 }, bounds);
+
+      expect(settings.autoHideWhenUnfocused).toBe(false);
+    });
+
+    test("keeps a valid boolean", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        autoHideWhenUnfocused: true,
+      }, bounds);
+
+      expect(settings.autoHideWhenUnfocused).toBe(true);
+    });
+
+    test("drops a non-boolean value, defaulting to false", () => {
+      const settings = normalizeOverlaySettings({
+        schemaVersion: 5,
+        autoHideWhenUnfocused: "yes",
+      }, bounds);
+
+      expect(settings.autoHideWhenUnfocused).toBe(false);
+    });
+
+    test("round-trips through save and load", async () => {
+      const settingsPath = await createSettingsPath();
+      const settings = defaultOverlaySettings(bounds);
+      settings.autoHideWhenUnfocused = true;
+      await saveOverlaySettings(settings, settingsPath);
+
+      const reloaded = await loadOverlaySettings(settingsPath, bounds);
+      expect(reloaded.autoHideWhenUnfocused).toBe(true);
+    });
+  });
 });
 
 async function createSettingsPath(): Promise<string> {

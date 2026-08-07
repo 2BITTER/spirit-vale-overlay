@@ -88,6 +88,7 @@ export type LauncherSettingsRpc = {
     setOverlayLocked: { params: { locked: boolean }; response: SharedSettingsState };
     setOverlayElementEnabled: { params: { id: OverlayElementId; enabled: boolean }; response: SharedSettingsState };
     setOverlayVisible: { params: { visible: boolean }; response: SharedSettingsState };
+    setAutoHideWhenUnfocused: { params: { enabled: boolean }; response: SharedSettingsState };
     setShortcut: { params: { action: KeybindAction; shortcut: string }; response: SharedSettingsState };
     setOverlayRequiredStatuses: {
       params: { category: RequiredStatusCategory; statusIds: string[] };
