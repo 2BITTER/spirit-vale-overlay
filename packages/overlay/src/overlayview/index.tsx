@@ -155,6 +155,13 @@ function App() {
             >
               {snapEnabled.value ? "Snap: On" : "Snap: Off"}
             </button>
+            <button
+              class={next.autoHideWhenUnfocused ? "lock-pill autohide-pill active" : "lock-pill autohide-pill"}
+              type="button"
+              onClick={() => void setAutoHideWhenUnfocused(!next.autoHideWhenUnfocused)}
+            >
+              {next.autoHideWhenUnfocused ? "Auto-hide: On" : "Auto-hide: Off"}
+            </button>
             <button class="lock-pill" type="button" onClick={() => void setLocked(true)}>Lock overlay</button>
           </div>
         </div>
@@ -976,6 +983,11 @@ function setElementGrowthDirection(id: OverlayElementId, direction: StatusGrowth
 
 function setElementColor(id: OverlayElementId, color: string | undefined): Promise<void> {
   return electroview.rpc?.request.setElementColor({ id, color })
+    .then((next) => { controlState.value = next; }) ?? Promise.resolve();
+}
+
+function setAutoHideWhenUnfocused(enabled: boolean): Promise<void> {
+  return electroview.rpc?.request.setAutoHideWhenUnfocused({ enabled })
     .then((next) => { controlState.value = next; }) ?? Promise.resolve();
 }
 
